@@ -4022,6 +4022,14 @@ struct FlightSession {
 
     // SpawnSolar: puts a [MsnSolar] into space (once; it stays until the mission ends).
     void spawn_solar(const Mission& m, std::string_view nickname) {
+        // Once there, it stays; but one an earlier mission left elsewhere under the same name
+        // makes way (M12's Osiris at the Nomad lair, M13's back in St01).
+        for (auto& d : m.script.solars)
+            if (iequals(d.nickname, nickname))
+                std::erase_if(msn_solars, [&](const MissionSolar& s) {
+                    return iequals(s.nickname, nickname) &&
+                           (s.pos - DVec3{d.position[0], d.position[1], d.position[2]}).length() > 1.0 && !solar_here(s);
+                });
         for (auto& s : msn_solars)
             if (iequals(s.nickname, nickname)) return;
         for (auto& d : m.script.solars)
