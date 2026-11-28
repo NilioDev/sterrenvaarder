@@ -379,11 +379,19 @@ void MissionRunner::update(float dt, const MissionWorld& w, const ActionFn& act)
             // (the set-up after a save, the next step of a chain), so the system is no bar.
             // Nor for SystemEnter / SystemExit and BaseEnter / LocEnter, which name their
             // system or base themselves (a script may enter one system under a trigger bound
-            // to another; M10 ends on a base the player is moved to in another system).
+            // to another; M10 ends on a base the player is moved to in another system), nor
+            // for Destroyed of a mission solar placed in the player's system (M13's generators
+            // lie in another system than their triggers name).
+            auto solar_here = [&](const std::string& name) {
+                for (auto& so : script_.solars)
+                    if (iequals(so.nickname, name) && iequals(so.system, sys)) return true;
+                return false;
+            };
             bool always = !t.conditions.empty();
             for (auto& c : t.conditions)
                 always = always && (iequals(c.name, "True") || iequals(c.name, "SystemEnter") || iequals(c.name, "SystemExit") ||
-                                    iequals(c.name, "BaseEnter") || iequals(c.name, "LocEnter"));
+                                    iequals(c.name, "BaseEnter") || iequals(c.name, "LocEnter") ||
+                                    (iequals(c.name, "Destroyed") && solar_here(c.arg(0))));
             if (!exit_cnd && !always) continue;
         }
         bool ok = !t.conditions.empty();

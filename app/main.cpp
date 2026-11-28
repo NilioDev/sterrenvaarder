@@ -1537,6 +1537,7 @@ struct FlightSession {
     }
 
     // Puts the ship docked at a base of this system (new games and loaded saves).
+    SystemObject bare_base;  // stands in for a base with no object in space
     bool dock_at_base(const StarSystem& sys, const std::string& base) {
         // Planets are left through their dock ring (the planet itself names the base too);
         // stations through themselves.
@@ -1552,6 +1553,16 @@ struct FlightSession {
         if (!best)
             for (auto& m : msn_solars)
                 if (solar_here(m) && iequals(m.obj.base, base)) { best = &m.obj; break; }
+        // A base with nothing in space to dock with (M13 ends by landing the player on one in
+        // St03b): put them there all the same, where they are.
+        if (!best && econ && econ->base(base) && iequals(econ->base(base)->system, sys.nickname)) {
+            bare_base = {};
+            bare_base.nickname = std::string(base);
+            bare_base.base = std::string(base);
+            bare_base.pos = {static_cast<float>(ship.pos.x), static_cast<float>(ship.pos.y), static_cast<float>(ship.pos.z)};
+            on_docked(bare_base);
+            return true;
+        }
         if (!best) return false;
         auto sp = game::launch_point(*best, approach_distance(*best) + 100.f);
         ship.pos = sp.pos;
@@ -1675,6 +1686,7 @@ struct FlightSession {
     std::set<std::string> autoplay_rooms;
     void autoplay_docked(const StarSystem& sys, float dt) {
         if (!docked() || !mission || !mission->runner) return;
+        if (mission->next_in > 0) return;  // won: the next mission begins here (M12 aboard the Osiris)
         if (!iequals(autoplay_base, player.base)) {
             autoplay_base = player.base;
             autoplay_rooms.clear();
@@ -1833,12 +1845,20 @@ struct FlightSession {
         }
         return false;
     }
+    std::string arrived_gate;  // the gate the player came out of, for a while (see autoplay)
+    float arrived_for = 0;
     bool autoplay_leaving = false;  // the objective is a way out: fight only what comes close
     void autoplay(const StarSystem& sys) {
         input.steer = {};
         firing = false;
         autoplay_doing.clear();
         if (docked() || space_scene) return;
+        // The gate just come out of is not the way on for a minute, or until 2.5 km off (M12's
+        // core is left by its other gate; M11 takes the same one back after a fight).
+        arrived_for += 1.f / 60;
+        if (!arrived_gate.empty())
+            if (auto* g = object_named(sys, arrived_gate); !g || arrived_for > 60.f || (DVec3{g->pos.x, g->pos.y, g->pos.z} - ship.pos).length() > 2500)
+                arrived_gate.clear();
         // Leashes (DistShip / DistVec = outside, Player, ...: the mission fails out there):
         // past three quarters of the way, turn back before anything else.
         if (mission && mission->runner && nav == Nav::Free) {
@@ -1881,7 +1901,7 @@ struct FlightSession {
                         held = held || (fails && iequals(c.name, "DistShip") && iequals(c.arg(0), "outside") &&
                                         (iequals(c.arg(1), o->nickname) || iequals(c.arg(2), o->nickname)));
                 }
-                if (held) {
+                if (held && !iequals(o->nickname, arrived_gate)) {
                     DVec3 to = DVec3{o->pos.x, o->pos.y, o->pos.z} - ship.pos;
                     if (to.length() < 1200) {
                         contacts.push_back({o->nickname, {}, 0, true});
@@ -2064,6 +2084,21 @@ struct FlightSession {
                         for (auto& c : t.conditions)
                             if (iequals(c.name, "DistVec") && iequals(c.arg(0), "outside") && iequals(c.arg(1), "Player") && !leads_to_fail(t, 3))
                                 leaving = true;
+            // A countdown runs that fails the mission (M12: the jump hole closes in ten
+            // minutes): no time for fights the mission doesn't ask for.
+            bool hurry = false;
+            if (mission && mission->runner)
+                for (auto& t : mission->script.triggers)
+                    if (!hurry && mission->runner->active(t.nickname))
+                        for (auto& c : t.conditions)
+                            if (iequals(c.name, "Timer") && leads_to_fail(t, 12)) hurry = true;
+            leaving = leaving || hurry;
+            // The way out is close: make for it, past what doesn't have to die (M11: Nomads
+            // that keep coming at the gate to New York).
+            if (leaving && mission && mission->waypoint && !mission->waypoint->object.empty())
+                if (auto* o = object_named(sys, mission->waypoint->object);
+                    o && o->is_jump() && (DVec3{o->pos.x, o->pos.y, o->pos.z} - ship.pos).length() < 5000)
+                    hurry = true;
             int best_rank = 4;
             for (auto& n : npcs)
                 if (n.body.alive() && n.hostile && !n.cloaked)
@@ -2071,6 +2106,7 @@ struct FlightSession {
                         // Worn down as far as the player's guns go (Invulnerable): nothing left to do.
                         if (n.body.player_floor > 0 && n.body.hull <= n.body.player_floor + 1.f) continue;
                         int r = rank(n);
+                        if (hurry && r >= 0) continue;  // only marked ones
                         if (leaving && (is_big_ship(n) || d >= 1500)) continue;
                         if (r > 0 && d >= 3000) continue;  // only ships the mission waits on are worth a chase
                         // A capital ship isn't worth a fighter's time while the objective lies elsewhere.
@@ -2116,7 +2152,8 @@ struct FlightSession {
             for (auto& ms : msn_solars)
                 if (!autoplay_leaving && ms.destructible && ms.body.alive() && solar_here(ms) && (any_wanted ? wanted(ms) : solar_hostile(ms))) {
                     double d = (ms.pos - ship.pos).length();
-                    if (d > (any_wanted ? 8000 : 4000)) continue;
+                    // Far off only with no objective to fly to (M13: the generators across the city).
+                    if (d > (!any_wanted ? 4000 : mission && mission->waypoint ? 8000 : 30000)) continue;
                     const game::Combatant* in_way = line_blocker(ship.pos, ms.pos, ms.body.id);
                     bool clear = !in_way;
                     if (!pick || (clear && !pick_clear) || (clear == pick_clear && d < pick_d))
@@ -2246,13 +2283,15 @@ struct FlightSession {
             if (mission->waypoint && !mission->waypoint->system.empty() && !leads_here(*mission->waypoint, sys.nickname))
                 goals.push_back(mission->waypoint->system);
         }
+        const SystemObject* came_by = arrived_gate.empty() ? nullptr : object_named(sys, arrived_gate);
         for (auto& goal : goals) {
                 if (iequals(goal, sys.nickname)) continue;
+                if (came_by && iequals(came_by->goto_system, goal)) continue;  // just came from there
                 std::string hop = next_system_toward(sys.nickname, goal);
                 if (hop.empty()) continue;
                 const SystemObject* gate = nullptr;
                 for (auto& o : sys.objects)
-                    if (o.is_jump() && iequals(o.goto_system, hop) &&
+                    if (o.is_jump() && iequals(o.goto_system, hop) && !iequals(o.nickname, arrived_gate) &&
                         (!gate || (DVec3{o.pos.x, o.pos.y, o.pos.z} - ship.pos).length() < (DVec3{gate->pos.x, gate->pos.y, gate->pos.z} - ship.pos).length()))
                         gate = &o;
                 if (!gate) continue;
@@ -2280,9 +2319,11 @@ struct FlightSession {
         }
         DVec3 to = m.waypoint - ship.pos;
         double dist = to.length();
-        // A waypoint on a trade lane ring or a jump gate: take it, as a player would.
+        // A waypoint on a trade lane ring or a jump gate: take it, as a player would; not the
+        // one just come through before flying off from it (M12: the lair's airlock).
         if (mission && mission->waypoint && !mission->waypoint->object.empty() && dist < 1200)
-            if (auto* o = object_named(sys, mission->waypoint->object); o && (o->is_tradelane() || o->is_jump())) {
+            if (auto* o = object_named(sys, mission->waypoint->object);
+                o && (o->is_tradelane() || o->is_jump()) && !iequals(o->nickname, arrived_gate)) {
                 contacts.push_back({o->nickname, {}, 0, true});
                 target = static_cast<int>(contacts.size() - 1);
                 dock_request(sys);
@@ -2340,6 +2381,11 @@ struct FlightSession {
                         const std::string& bb = !best->dock_with.empty() ? best->dock_with : best->base;
                         if (!chosen || (!goal_base.empty() && iequals(bb, goal_base))) chosen = best;
                     }
+            // Docking anywhere will do (SpaceExit): the objective's object, when it takes ships.
+            if (!chosen && mission && mission->runner && !space_work && !mission->maneuver_off.count("dock") &&
+                !mission->runner->waiting_on("SpaceExit").empty() && mission->waypoint && !mission->waypoint->object.empty())
+                if (auto* wo = object_named(sys, mission->waypoint->object); wo && (!wo->base.empty() || !wo->dock_with.empty()))
+                    chosen = wo;
             if (chosen) {
                 contacts.push_back({chosen->nickname, {}, 0, true});
                 target = static_cast<int>(contacts.size() - 1);
@@ -3847,6 +3893,42 @@ struct FlightSession {
     }
 
     // The [MsnSolar] (of this or an earlier mission) that carries a base, if any.
+    // A base aboard a mission ship (the Osiris): brings that ship in from this mission or a
+    // story mission next to it (M10 moves the player aboard M11's Osiris; M12 begins aboard
+    // the one M11 brings). True when the base is there now.
+    bool bring_base_ship(std::string_view base) {
+        if (!mission || !vfs || !rend) return false;
+        auto here = [&] {
+            for (auto& m : msn_solars)
+                if (solar_here(m) && iequals(m.obj.base, base)) return true;
+            for (auto& o : rend->system().objects)
+                if (iequals(o.base, base) || iequals(o.dock_with, base)) return true;
+            return false;
+        };
+        if (here()) return true;
+        if (auto solar = solar_with_base(*mission, base); !solar.empty()) {
+            spawn_solar(*mission, solar);
+            if (here()) return true;
+        }
+        const auto& order = game::story_missions();
+        auto it = std::find_if(order.begin(), order.end(), [&](const std::string& n) { return iequals(n, mission->name); });
+        if (it == order.end()) return false;
+        for (int d : {1, -1, 2, -2}) {
+            auto pos = (it - order.begin()) + d;
+            if (pos < 0 || pos >= static_cast<long>(order.size())) continue;
+            const std::string& n = order[static_cast<std::size_t>(pos)];
+            std::string file = "missions/" + to_lower(n) + "/" + to_lower(n) + ".ini";
+            if (!vfs->exists(file)) continue;
+            Mission other;
+            other.script = parse_mission(parse_ini(vfs->read(file)));
+            if (auto solar = solar_with_base(other, base); !solar.empty()) {
+                spawn_solar(other, solar);
+                if (here()) return true;
+            }
+        }
+        return false;
+    }
+
     std::string solar_with_base(const Mission& m, std::string_view base) const {
         for (auto& s : msn_solars)
             if (iequals(s.obj.base, base)) return s.nickname;
@@ -4351,8 +4433,13 @@ struct FlightSession {
         m.runner->update(dt, view, [&](const MsnCommand& a, const MsnTrigger& trg) {
             if (trace) SDL_Log("TRG %.0f %s: %s %s", sim_time, trg.nickname.c_str(), a.name.c_str(), a.arg(0).c_str());
             if (iequals(a.name, "SpawnShip")) {
-                mission_spawn(a.arg(0));
-                // SpawnShip = ship, objective list it starts with
+                // SpawnShip = ship, objective list (or no_ol) [, x, y, z [, orientation w, x, y, z]]:
+                // the spot overrides the ship's own (M13 brings Orillion out beside the Osiris).
+                std::optional<DVec3> at;
+                std::optional<Quat> facing;
+                if (a.args.size() >= 5) at = DVec3{a.num(2), a.num(3), a.num(4)};
+                if (a.args.size() >= 9) facing = Quat{a.num(5), a.num(6), a.num(7), a.num(8)}.normalized();
+                mission_spawn(a.arg(0), at, facing);
                 if (a.args.size() > 1)
                     if (auto* ol = m.script.obj_list(a.arg(1)))
                         for_mission_ships(a.arg(0), [&](NpcShip& n) {
@@ -4435,6 +4522,15 @@ struct FlightSession {
                 }
             } else if (iequals(a.name, "NagOff")) {
                 std::erase_if(m.nags, [&](const Mission::Nag& x) { return iequals(x.name, a.arg(0)); });
+            } else if (iequals(a.name, "DockRequest")) {
+                // DockRequest = object: the player's ship asks to dock there itself (M12: the
+                // airlock into the Nomad lair, as the player flies up to it).
+                if (rend && !docked())
+                    if (auto* o = object_named(rend->system(), a.arg(0))) {
+                        contacts.push_back({o->nickname, {}, 0, true});
+                        target = static_cast<int>(contacts.size() - 1);
+                        dock_request(rend->system());
+                    }
             } else if (iequals(a.name, "PobjIdle")) {
                 // PobjIdle: the player's orders end (no_params); with a ship named, its orders.
                 if (a.args.empty() || iequals(a.arg(0), "no_params") || iequals(a.arg(0), "Player")) player_idle();
@@ -5061,6 +5157,8 @@ void handle_jump(FlightSession& fs, Renderer& renderer, Camera& cam) {
     fs.target = -1;
     fs.update_contacts(renderer.system());
     fs.update_camera(cam, 1.0);
+    fs.arrived_gate = obj;
+    fs.arrived_for = 0;
     SDL_Log("jumped to %s (%s)", sys.c_str(), obj.c_str());
 }
 
@@ -5095,24 +5193,8 @@ void handle_story(FlightSession& fs, Renderer& renderer, Camera& cam) {
     fs.loots.clear();
     }
     if (!r.solar.empty() && fs.mission) fs.spawn_solar(*fs.mission, r.solar);
-    // A base aboard a ship of a later mission (M10 ends by moving the player aboard the
-    // Osiris of M11): bring that ship in now; the next mission keeps it.
     bool docked = fs.dock_at_base(renderer.system(), r.base);
-    if (!docked && r.solar.empty() && fs.vfs && fs.mission) {
-        const auto& order = game::story_missions();
-        auto it = std::find_if(order.begin(), order.end(), [&](const std::string& n) { return iequals(n, fs.mission->name); });
-        for (auto next = it == order.end() ? it : it + 1; next != order.end() && next <= it + 2; ++next) {
-            std::string file = "missions/" + to_lower(*next) + "/" + to_lower(*next) + ".ini";
-            if (!fs.vfs->exists(file)) continue;
-            FlightSession::Mission later;
-            later.script = parse_mission(parse_ini(fs.vfs->read(file)));
-            if (auto solar = fs.solar_with_base(later, r.base); !solar.empty()) {
-                fs.spawn_solar(later, solar);
-                break;
-            }
-        }
-        docked = fs.dock_at_base(renderer.system(), r.base);
-    }
+    if (!docked && r.solar.empty() && fs.bring_base_ship(r.base)) docked = fs.dock_at_base(renderer.system(), r.base);
     if (!docked) {
         SDL_Log("cannot move the player to %s", r.base.c_str());
         return;
@@ -5350,6 +5432,13 @@ int run(const Args& args) {
                 std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
                 for (auto& sec : parse_text_ini(text))
                     if (iequals(sec.name, "Mission")) fs->restore_mission(vfs, sec);
+                // Saved aboard a mission ship (the Osiris): it is there again now the mission is.
+                if (!p->base.empty() && !fs->docked() && fs->bring_base_ship(p->base) && fs->dock_at_base(renderer.system(), p->base))
+                    SDL_Log("docked again at %s", p->base.c_str());
+                // And the ship the mission waits for the player to dock with.
+                if (fs->mission && fs->mission->runner)
+                    for (const char* cnd : {"BaseEnter", "LocEnter"})
+                        for (auto& c : fs->mission->runner->waiting_on(cnd)) fs->bring_base_ship(iequals(cnd, "BaseEnter") ? c.arg(0) : c.arg(1));
             } else if (args.new_game || (fs->mission && !args.system_given)) {
                 std::string msn_base, msn_room, msn_solar;  // where --mission begins
                 if (!start) throw std::runtime_error("characters/newcharacter.ini not found");

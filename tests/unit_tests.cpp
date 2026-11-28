@@ -1321,6 +1321,19 @@ static void test_mission_start() {
     yr.start();
     yr.update(0.1f, mw, act);  // True fires in Sys01 too
     CHECK(pings == 1);
+    // Destroyed of a mission solar placed in the player's system counts, whatever the
+    // trigger's system line says; of a ship there it does not.
+    MissionScript ds = parse_mission(parse_text_ini(
+        "[MsnSolar]\nnickname = gen_1\nsystem = Sys01\n"
+        "[Trigger]\nnickname = t_kill\nsystem = Sys02\nInitState = ACTIVE\nCnd_Destroyed = gen_1, 1\nAct_Ping = x\n"
+        "[Trigger]\nnickname = t_ship\nsystem = Sys02\nInitState = ACTIVE\nCnd_Destroyed = wing_1, 1\nAct_Ping = y\n"));
+    game::MissionRunner dr(ds);
+    pings = 0;
+    dr.start();
+    dr.event({game::MissionEvent::Type::Destroyed, "gen_1", "Player", ""});
+    dr.event({game::MissionEvent::Type::Destroyed, "wing_1", "Player", ""});
+    dr.update(0.1f, mw, act);  // mw is in Sys01
+    CHECK(pings == 1);
     // SystemEnter names its own system; the trigger's system line is no bar.
     MissionScript es = parse_mission(parse_text_ini(
         "[Trigger]\nnickname = t_enter\nsystem = Sys02\nInitState = ACTIVE\nCnd_SystemEnter = Sys01\nAct_Ping = x\n"));
