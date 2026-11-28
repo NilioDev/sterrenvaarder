@@ -1840,8 +1840,15 @@ struct FlightSession {
     bool leads_to_fail(const MsnTrigger& t, int depth) const {
         for (auto& a : t.actions) {
             if (iequals(a.name, "ChangeState") && iequals(a.arg(0), "FAIL")) return true;
+            // Only through countdowns (a Timer or the end of a nag, then the next): a leash fails
+            // the mission after a few nags, while a step on (M04: leaving the jump gate's sphere sends in bounty
+            // hunters, who might kill Juni) is no leash.
             if (depth > 0 && iequals(a.name, "ActTrig"))
-                if (auto* next = mission->script.trigger(a.arg(0)); next && leads_to_fail(*next, depth - 1)) return true;
+                if (auto* next = mission->script.trigger(a.arg(0))) {
+                    bool countdown = !next->conditions.empty();
+                    for (auto& c : next->conditions) countdown = countdown && (iequals(c.name, "Timer") || iequals(c.name, "CommComplete"));
+                    if (countdown && leads_to_fail(*next, depth - 1)) return true;
+                }
         }
         return false;
     }
@@ -5168,6 +5175,14 @@ void handle_story(FlightSession& fs, Renderer& renderer, Camera& cam) {
     if (!fs.pending_next_mission.empty()) {
         std::string next = fs.pending_next_mission;
         fs.pending_next_mission.clear();
+        // The last mission's ships leave with it: the next one brings its own, and an old ship
+        // under the same name would stand in for the new one (M09's Hakkera in M10).
+        for (auto& n : fs.npcs)
+            if (n.body.alive() && !n.mission_name.empty()) {  // as a ship that docks away
+                n.docked_away = true;
+                n.mesh = {};
+                n.body.hull = 0;
+            }
         if (fs.vfs && fs.start_mission(*fs.vfs, next)) {
             // The player carries over; only a mission that begins in another system moves them.
             auto where = game::mission_start(fs.mission->script);
